@@ -26,6 +26,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
 
 from .config import (
     CONTEXT_FRAMES,
@@ -104,6 +105,26 @@ class ChunkReply(BaseModel):
     retained_frames: int
 
 
+class PreviewReply(BaseModel):
+    session_id: str
+    # The block number the next committed chunk must use.  While a chunk is
+    # being decoded this still names the block that is in flight: the reply
+    # reflects the previous commit, not that partial work.
+    next_seq: int
+    blocks: int
+    done: bool
+    # Confirmed subtitle up to the last committed block.  Never includes the
+    # speculative tail.
+    text: str
+    # Best guess for characters the last committed block could not confirm,
+    # scored with the real left context and zero right padding.  It may be
+    # rewritten by the next block and must replace (not extend) ``text``.
+    preview_tail: str
+    # How many trailing frames (at most CONTEXT_FRAMES) produced that guess.
+    preview_frames: int
+    retained_frames: int
+
+
 @app.exception_handler(SessionError)
 async def session_error_handler(_: Request, exc: SessionError) -> JSONResponse:
     payload: dict = {"error": type(exc).__name__, "detail": str(exc)}
@@ -132,6 +153,7 @@ def index() -> dict:
             "POST /sessions",
             "POST /sessions/{id}/chunks?seq=N&final=false",
             "GET /sessions/{id}",
+            "GET /sessions/{id}/preview",
             "DELETE /sessions/{id}",
         ],
     }
@@ -160,6 +182,42 @@ def get_session(session_id: str) -> dict:
     if session is None:
         raise SessionNotFound(f"unknown session {session_id}")
     return session.snapshot()
+
+
+@app.get("/sessions/{session_id}/preview", response_model=PreviewReply)
+def get_preview(session_id: str) -> PreviewReply:
+    """Subtitle preview for the last committed block.
+
+    Reads the atomically published snapshot without the session lock, so a
+    query served while the next block is still being decoded returns the
+    previous block's preview rather than waiting for it.
+    """
+    session = SESSIONS.get(session_id)
+    if session is None:
+        raise SessionNotFound(f"unknown session {session_id}")
+    state = session.preview_snapshot()
+    if state is None:
+        # No chunk has been committed yet: nothing to preview.
+        return PreviewReply(
+            session_id=session_id,
+            next_seq=0,
+            blocks=0,
+            done=False,
+            text="",
+            preview_tail="",
+            preview_frames=0,
+            retained_frames=0,
+        )
+    return PreviewReply(
+        session_id=state.session_id,
+        next_seq=state.next_seq,
+        blocks=state.blocks,
+        done=state.done,
+        text=state.text,
+        preview_tail=state.preview_tail,
+        preview_frames=state.preview_frames,
+        retained_frames=state.retained_frames,
+    )
 
 
 @app.delete("/sessions/{session_id}", status_code=204)
@@ -191,7 +249,7 @@ async def submit_chunk(
             f"chunk body exceeds {MAX_BLOCK_BYTES} bytes; split it into smaller blocks"
         )
 
-    result = session.append_chunk(seq=seq, pcm=body, final=final)
+    result = await run_in_threadpool(session.append_chunk, seq, body, final)
     return ChunkReply(
         session_id=session_id,
         seq=result.seq,

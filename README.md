@@ -18,6 +18,7 @@ the current frame plus two frames on each side.
 | `POST /sessions` | Create a session. Reply contains `session_id`, `next_seq=0`, format constants and the vocabulary. |
 | `POST /sessions/{id}/chunks?seq=N&final=false` | Send block `N` as the raw body. |
 | `GET /sessions/{id}` | Snapshot: next expected seq, accumulated text, counters. |
+| `GET /sessions/{id}/preview` | Subtitle preview for the last committed block: next block number, confirmed text and a speculative tail. |
 | `DELETE /sessions/{id}` | Drop a session. |
 | `GET /health`, `GET /` | Liveness and format metadata. |
 
@@ -39,7 +40,37 @@ Rules:
 
 Bodies over 8 MiB (~4.3 min of audio) are rejected; split them into more blocks.
 
-### Reported counters
+### Subtitle preview
+
+`GET /sessions/{id}/preview` answers the question "what might the next character
+be?" without waiting for the next block. It returns:
+
+| Field | Meaning |
+| --- | --- |
+| `next_seq` | Block number the next committed chunk must use. |
+| `blocks` | How many chunks have been committed. |
+| `done` | Whether the recording has been finalised. |
+| `text` | Confirmed subtitle after the last committed block. |
+| `preview_tail` | Best guess for letters the last block could **not** yet confirm. |
+| `preview_frames` | How many trailing frames (at most 2) produced that guess. |
+| `retained_frames` | Same constant-sized state counter as the chunk reply. |
+
+The tail is speculative. The pending frames are scored with the same model,
+the real left context and the current CTC carry-in, padding the missing right
+frames with zero features. When more audio arrives the next block may confirm
+a different string, so a client updating a subtitle line should render
+`text + preview_tail` and **replace** the previous `text + preview_tail`
+rather than append to it. On the final block `preview_tail` is empty because
+the tail has already been flushed into `text`.
+
+The preview is computed from a snapshot published only after a block commits.
+A query issued while the next block is still being decoded therefore returns
+the previous block's preview instead of blocking on the in-flight work. The
+scoring pass for the preview never writes `text`, the CTC carry-in
+(`last_label`) or any counter, so reading the preview cannot change the
+official subtitle.
+
+## Reported counters
 
 `frames_in_block` is the audio in this request. `frames_extracted` is how many
 frames this request actually ran feature extraction on, and `frames_reused` is
@@ -73,6 +104,7 @@ character, not two.
 ```bash
 docker compose up --build        # service on http://localhost:8000
 python demo/stream_demo.py       # streamed vs one-shot comparison
+python demo/preview_demo.py      # preview tail, then rewrite on next chunk
 ```
 
 Or locally:
@@ -102,8 +134,16 @@ curl -s -X POST --data-binary @block9.pcm \
 # the correct next block, then end of recording
 curl -s -X POST --data-binary @block1.pcm \
   'localhost:8000/sessions/<id>/chunks?seq=1&final=false'
+
+# preview while the next block is still arriving: the previous block's
+# confirmed text plus a speculative tail for the two held-back frames
+curl -s localhost:8000/sessions/<id>/preview
+# {"session_id":"...","next_seq":2,"blocks":2,"done":false,
+#  "text":"su","preview_tail":"m","preview_frames":2,...}
+
 curl -s -X POST --data-binary '' \
   'localhost:8000/sessions/<id>/chunks?seq=2&final=true'
+# after final: preview_tail is "" and text holds the flushed tail
 ```
 
 `blockN.pcm` is raw int16 PCM; generate one with
@@ -115,4 +155,7 @@ curl -s -X POST --data-binary '' \
 fixed chunk sizes (including single-frame blocks), duplicate labels on a
 steady tone across every boundary, final tail flush, constant session state
 over long recordings, counter accounting, and the HTTP contract (wrong seq,
-bad payload, chunks after final, prefix-monotonic text).
+bad payload, chunks after final, prefix-monotonic text). The preview API is
+covered for its field contract, tail rewrites when later audio contradicts the
+guess, empty tail after final, non-interference with confirmed text and
+counters, and a preview query served while a chunk is still decoding.

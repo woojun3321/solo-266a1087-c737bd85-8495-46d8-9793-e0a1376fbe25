@@ -34,6 +34,25 @@ from .model import get_model
 _ZERO_CTX = np.zeros((CONTEXT_FRAMES, FEATURE_DIM), dtype=np.float64)
 
 
+@dataclass(frozen=True)
+class PreviewState:
+    """Immutable snapshot of the last committed progress, for the preview API.
+
+    Published atomically at the end of every successful chunk commit, so a
+    preview request never has to take the session lock -- it keeps answering
+    with the previous block's preview while the next block is being scored.
+    """
+
+    session_id: str
+    next_seq: int
+    blocks: int
+    done: bool
+    text: str
+    preview_tail: str
+    preview_frames: int
+    retained_frames: int
+
+
 class SessionError(Exception):
     status_code = 400
 
@@ -92,6 +111,10 @@ class StreamingSession:
     total_frames_scored: int = 0
     blocks: int = 0
     finished_at: float = 0.0
+    # Published atomically at the end of every successful commit.  The preview
+    # endpoint reads it without taking ``lock``, so it can answer with the
+    # previous block's speculative tail while the next block is being scored.
+    _preview: PreviewState | None = field(default=None, repr=False)
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     # -- public API ------------------------------------------------------
@@ -136,14 +159,27 @@ class StreamingSession:
             tail_text: str | None = None
             if final:
                 # Only the recording's true end is padded with zeros, exactly
-                # as a whole-recording decode does.
+                # as a whole-recording decode does.  Nothing is left pending,
+                # so no speculative tail is produced either.
                 tail_text, tail_scored = self._score(
                     features, ready_end, buffer_len, zero=True
                 )
+                preview_tail, preview_frames = "", 0
                 scored += tail_scored
                 new_text += tail_text
                 self.done = True
                 self.finished_at = time.monotonic()
+            else:
+                # Speculative characters for the frames this block could not
+                # yet confirm.  ``self.last_label`` now carries the arg-max of
+                # the last scored frame, i.e. the CTC context the pending
+                # frames inherit.  Scoring them with zero right padding is the
+                # best guess available until the next block arrives.  The
+                # helper passes the carry-in through, so ``last_label`` is not
+                # modified and the guess can never leak into the real decode.
+                preview_tail, preview_frames = self._preview_tail(
+                    features, ready_end, buffer_len
+                )
 
             self.text += new_text
             self.blocks += 1
@@ -152,6 +188,17 @@ class StreamingSession:
             self.total_frames_extracted += buffer_len
             self.total_frames_scored += scored
             self._retain(buffer_frames, buffer_start)
+            retained = len(self.kept_pcm) // FRAME_BYTES
+            self._preview = PreviewState(
+                session_id=self.session_id,
+                next_seq=self.next_seq,
+                blocks=self.blocks,
+                done=self.done,
+                text=self.text,
+                preview_tail=preview_tail,
+                preview_frames=preview_frames,
+                retained_frames=retained,
+            )
 
             return ChunkResult(
                 seq=seq,
@@ -182,6 +229,17 @@ class StreamingSession:
                 "total_frames_scored": self.total_frames_scored,
             }
 
+    def preview_snapshot(self) -> PreviewState | None:
+        """Lock-free read of the last committed preview.
+
+        Deliberately does not take ``lock``: while another request is inside
+        ``append_chunk`` the caller still gets the previous block's state
+        instead of blocking on the in-flight decode.  ``append_chunk`` only
+        publishes the record after all of its state updates, so any record
+        read here is a consistent committed version.
+        """
+        return self._preview
+
     # -- internals -------------------------------------------------------
     def _score(
         self,
@@ -196,6 +254,29 @@ class StreamingSession:
         right_ctx = _ZERO_CTX if zero else features[end : end + CONTEXT_FRAMES]
         text, self.last_label = score_features(
             features[start:end], left_ctx, right_ctx, self.last_label, get_model()
+        )
+        return text, end - start
+
+    def _preview_tail(
+        self,
+        features: np.ndarray,
+        start: int,
+        end: int,
+    ) -> tuple[str, int]:
+        """Speculatively decode the frames a block could not yet confirm.
+
+        ``features[start:end]`` are the frames still missing their right
+        neighbours.  They are scored with the left context that is actually
+        available, the current CTC carry-in and zero right padding -- the best
+        guess available without waiting for more audio.  The result is
+        disposable: it is never appended to ``text`` and the CTC carry-in is
+        passed through unchanged, so it cannot leak into the committed decode.
+        """
+        if end <= start:
+            return "", 0
+        left_ctx = features[max(0, start - CONTEXT_FRAMES) : start]
+        text, _ = score_features(
+            features[start:end], left_ctx, _ZERO_CTX, self.last_label, get_model()
         )
         return text, end - start
 
