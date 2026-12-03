@@ -1,0 +1,24 @@
+services:
+  streaming-ctc:
+    build: .
+    image: streaming-ctc:local
+    ports:
+      - "8000:8000"
+    environment:
+      # Deterministic model: no secrets, no external services.
+      PYTHONHASHSEED: "0"
+      # Keep BLAS single-threaded so per-frame arg-max is reproducible.
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    restart: unless-stopped
